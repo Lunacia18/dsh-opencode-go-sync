@@ -1,0 +1,5 @@
+# Dynamically sync OpenCode Go live model metadata into llm-pi-ai via ctx.piAiProviders.
+- insert:
+    - id: dsh-opencode-go-sync
+      name: 'dsh-opencode-go-sync'
+      config: {}
