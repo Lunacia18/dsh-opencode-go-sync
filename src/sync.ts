@@ -93,6 +93,15 @@ function readApiInfo(apis: Record<string, unknown>, key: string): LiveApiInfo | 
   return isRecord(entry) ? (entry as LiveApiInfo) : undefined
 }
 
+function pickGoogleApiInfo(
+  generateContent: LiveApiInfo | undefined,
+  interactions: LiveApiInfo | undefined,
+): LiveApiInfo | undefined {
+  if (nonEmptyString(generateContent?.base_url) !== undefined) return generateContent
+  if (nonEmptyString(interactions?.base_url) !== undefined) return interactions
+  return generateContent ?? interactions
+}
+
 /** Map a live OpenCode Go chat model's `recommended_api`/`api` object to a DSH pi-ai wire protocol and `baseURL`. */
 export function resolveOverflowProtocol(
   liveModel: Partial<LiveModelRecord> | null | undefined,
@@ -104,6 +113,7 @@ export function resolveOverflowProtocol(
   const responses = readApiInfo(apis, 'responses')
   const messages = readApiInfo(apis, 'messages')
   const generateContent = readApiInfo(apis, 'generate-content')
+  const interactions = readApiInfo(apis, 'interactions')
 
   if (rec !== undefined) {
     if (rec === 'chat-completions') {
@@ -140,10 +150,10 @@ export function resolveOverflowProtocol(
     }
     if (rec === 'interactions') {
       // dsh-llm-pi-ai does not expose `google-interactions` (only `google-generative-ai`).
-      // Prefer `generate-content`'s base_url when present because it actually serves the
-      // `google-generative-ai` wire protocol; fall back to `interactions` only if absent.
+      // Prefer `generate-content` when it carries a usable base_url because it actually serves
+      // the `google-generative-ai` wire protocol; otherwise fall back to `interactions`.
       const spec = OVERFLOW_ROUTES['google-generative-ai']
-      const info = generateContent ?? readApiInfo(apis, 'interactions')
+      const info = pickGoogleApiInfo(generateContent, interactions)
       return {
         ...spec,
         baseURL: normalizeBaseUrl(info?.base_url, spec.api, spec.defaultBaseURL),
@@ -179,25 +189,38 @@ export function resolveOverflowProtocol(
       apiInfo: messages,
     }
   }
-  if (generateContent !== undefined) {
+  if (generateContent !== undefined || interactions !== undefined) {
     const spec = OVERFLOW_ROUTES['google-generative-ai']
+    const info = pickGoogleApiInfo(generateContent, interactions)
     return {
       ...spec,
-      baseURL: normalizeBaseUrl(generateContent.base_url, spec.api, spec.defaultBaseURL),
-      apiInfo: generateContent,
+      baseURL: normalizeBaseUrl(info?.base_url, spec.api, spec.defaultBaseURL),
+      apiInfo: info,
     }
   }
 
   return undefined
 }
 
+function defaultReasoningEfforts(toggle: unknown): PiAiReasoningEfforts {
+  if (toggle === false) {
+    const { off: _omitted, ...activeOnly } = DEFAULT_REASONING_EFFORTS
+    return activeOnly
+  }
+  return { ...DEFAULT_REASONING_EFFORTS }
+}
+
 /**
- * Translate live `capabilities.reasoning.effort` into `dsh-llm-pi-ai`'s `reasoningEfforts` dict.
+ * Translate live `capabilities.reasoning` (`effort` and `toggle`) into `dsh-llm-pi-ai`'s
+ * `reasoningEfforts` dict.
  *
- * When `supported === true` and `effort` is missing or empty, returns the five base levels
- * matching `pi-ai`'s default for reasoning models without `thinkingLevelMap` (otherwise DSH
- * marks hand-declared models as `reasoning: false`). When `effort` is explicitly declared as a
- * non-empty list containing no active thinking level beyond `"off"`, returns `undefined`.
+ * - When `supported === true` and `effort` is missing, empty, or contains only unrecognized
+ *   values (e.g. `"default"`), falls back to the five base levels matching `pi-ai`'s default
+ *   (omitting `off` when `toggle === false`).
+ * - When `effort` explicitly names `off`/`none` with no active thinking level beyond `"off"`,
+ *   returns `undefined` so the model is not downgraded by inventing unsupported levels.
+ * - When `toggle === true` and at least one active level is present, declares `off: null`
+ *   (unless `effort` already mapped `off`, e.g. `"none"`) so users can disable thinking.
  */
 export function buildReasoningEfforts(
   liveModel: Partial<LiveModelRecord> | null | undefined,
@@ -208,11 +231,12 @@ export function buildReasoningEfforts(
 
   const rawEfforts = Array.isArray(reasoning.effort) ? reasoning.effort : []
   if (rawEfforts.length === 0) {
-    return { ...DEFAULT_REASONING_EFFORTS }
+    return defaultReasoningEfforts(reasoning.toggle)
   }
 
   const efforts: PiAiReasoningEfforts = {}
   let hasActiveLevel = false
+  let hasExplicitOff = false
 
   for (const raw of rawEfforts) {
     if (typeof raw !== 'string') continue
@@ -220,6 +244,7 @@ export function buildReasoningEfforts(
     if (api === 'google-generative-ai') {
       if (normalized === 'none' || normalized === 'off') {
         efforts.off = null
+        hasExplicitOff = true
         continue
       }
       if (isGeminiThinkingLevel(normalized)) {
@@ -230,6 +255,7 @@ export function buildReasoningEfforts(
     }
     if (normalized === 'none' || normalized === 'off') {
       efforts.off = normalized === 'none' ? 'none' : null
+      hasExplicitOff = true
       continue
     }
     if (isThinkingLevel(normalized)) {
@@ -238,7 +264,15 @@ export function buildReasoningEfforts(
     }
   }
 
-  return hasActiveLevel ? efforts : undefined
+  if (!hasActiveLevel) {
+    return hasExplicitOff ? undefined : defaultReasoningEfforts(reasoning.toggle)
+  }
+
+  if (reasoning.toggle === true && efforts.off === undefined) {
+    efforts.off = null
+  }
+
+  return efforts
 }
 
 /**
@@ -448,25 +482,24 @@ export function buildSyncPlan({ builtinModels, liveModels, config }: BuildSyncPl
       const buckets = [...byUrl.values()].filter(bucket => bucket.models.length > 0)
       if (buckets.length === 0) continue
 
-      // Keep the canonical route id for the protocol's defaultBaseURL (when present) so
-      // response ordering never causes existing route keys to churn.
-      const canonical =
-        buckets.find(bucket => bucket.baseURL === bucket.defaultBaseURL) ?? buckets[0]!
-      const orderedBuckets = [
-        canonical,
-        ...buckets
-          .filter(bucket => bucket !== canonical)
-          .sort((left, right) => left.baseURL.localeCompare(right.baseURL)),
-      ]
+      // Reserve the bare protocol route id strictly for `defaultBaseURL`; every non-default
+      // endpoint gets a deterministic hash suffix so route keys never shift when upstream
+      // reorders models or adds/removes another endpoint.
+      const orderedBuckets = buckets.sort((left, right) => {
+        const leftIsDefault = left.baseURL === left.defaultBaseURL
+        const rightIsDefault = right.baseURL === right.defaultBaseURL
+        if (leftIsDefault !== rightIsDefault) return leftIsDefault ? -1 : 1
+        return left.baseURL.localeCompare(right.baseURL)
+      })
 
       for (const bucket of orderedBuckets) {
-        const isCanonical = bucket === canonical
-        const provider = isCanonical
+        const isDefault = bucket.baseURL === bucket.defaultBaseURL
+        const provider = isDefault
           ? bucket.baseProvider
           : `${bucket.baseProvider}-${shortUrlHash(bucket.baseURL)}`
-        const routeDisplayName = isCanonical
+        const routeDisplayName = isDefault
           ? bucket.displayName
-          : `${bucket.displayName} · ${formatEndpointLabel(bucket.baseURL, canonical.baseURL)}`
+          : `${bucket.displayName} · ${formatEndpointLabel(bucket.baseURL, bucket.defaultBaseURL)}`
 
         // When every model in the bucket shares the same output limit, declare it via
         // route-level `defaultMaxTokens` so dsh-llm-pi-ai sizes the models without turning

@@ -1,6 +1,6 @@
 {
   "name": "dsh-opencode-go-sync",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Automatically syncs OpenCode Go live model metadata (names, limits, retired models, and newly launched models) into DSH via piAiProviders.",
   "keywords": [
     "dsh",

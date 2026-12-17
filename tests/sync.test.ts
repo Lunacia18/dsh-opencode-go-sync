@@ -293,6 +293,63 @@ describe('sync planning', () => {
     ).toBeUndefined()
   })
 
+  it('adds off: null when toggle=true without overwriting explicit none, omits off on fallback when toggle=false, and falls back when effort has only unrecognized values (#1)', () => {
+    // Matches live deepseek-v4.1-flash-fast shape.
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, toggle: true, effort: ['low', 'high', 'max'] } } },
+        'openai-completions',
+      ),
+    ).toEqual({ low: 'low', high: 'high', max: 'max', off: null })
+
+    // Gemini with toggle=true also receives off: null.
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, toggle: true, effort: ['low', 'high'] } } },
+        'google-generative-ai',
+      ),
+    ).toEqual({ low: 'low', high: 'high', off: null })
+
+    // Preserve explicit "none" wire spelling when both toggle=true and effort includes "none".
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, toggle: true, effort: ['none', 'low'] } } },
+        'openai-completions',
+      ),
+    ).toEqual({ off: 'none', low: 'low' })
+
+    // Unrecognized effort entries (e.g. "default") fall back instead of downgrading to non-reasoning.
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, effort: ['default'] } } },
+        'openai-completions',
+      ),
+    ).toEqual(DEFAULT_REASONING_EFFORTS)
+
+    // Explicit toggle=false omits off on fallback (both missing effort and unrecognized-only effort).
+    const activeOnly = { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' }
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, toggle: false } } },
+        'openai-completions',
+      ),
+    ).toEqual(activeOnly)
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, toggle: false, effort: ['default'] } } },
+        'openai-completions',
+      ),
+    ).toEqual(activeOnly)
+
+    // Explicit off-only still returns undefined even if toggle=true (no active level to offer).
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, toggle: true, effort: ['off'] } } },
+        'openai-completions',
+      ),
+    ).toBeUndefined()
+  })
+
   it('splits overflow models with the same protocol but different base_url into separate routes, keeping defaultBaseURL canonical', () => {
     const plan = buildSyncPlan({
       builtinModels: SAMPLE_BUILTIN,
@@ -335,6 +392,52 @@ describe('sync planning', () => {
     expect(alt?.baseURL).toBe('https://other.example/openai/v1')
     expect(alt?.displayName).toContain('other.example')
     expect(alt?.models?.map(m => m.id)).toEqual(['new-alt-base'])
+  })
+
+  it('assigns deterministic hashed route keys to non-default baseURLs regardless of input order or absence of defaultBaseURL (#3)', () => {
+    const modelX = {
+      id: 'new-x',
+      type: 'chat',
+      recommended_api: 'chat-completions',
+      api: { 'chat-completions': { base_url: 'https://x.example/v1' } },
+    }
+    const modelY = {
+      id: 'new-y',
+      type: 'chat',
+      recommended_api: 'chat-completions',
+      api: { 'chat-completions': { base_url: 'https://y.example/v1' } },
+    }
+    const base = { id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 1214' }
+
+    const planXY = buildSyncPlan({
+      builtinModels: SAMPLE_BUILTIN,
+      liveModels: { data: [base, modelX, modelY] },
+      config: BASE_CONFIG,
+    })
+    const planYX = buildSyncPlan({
+      builtinModels: SAMPLE_BUILTIN,
+      liveModels: { data: [base, modelY, modelX] },
+      config: BASE_CONFIG,
+    })
+    const planXOnly = buildSyncPlan({
+      builtinModels: SAMPLE_BUILTIN,
+      liveModels: { data: [base, modelX] },
+      config: BASE_CONFIG,
+    })
+    expect(planXY && planYX && planXOnly).toBeTruthy()
+
+    const entriesXY = [...planXY!.overflowProfiles.entries()].map(([k, v]) => [k, v.baseURL])
+    const entriesYX = [...planYX!.overflowProfiles.entries()].map(([k, v]) => [k, v.baseURL])
+    expect(entriesXY).toEqual(entriesYX)
+    expect(planXY!.overflowProfiles.has('opencode-go-openai')).toBe(false)
+    for (const [key] of entriesXY) {
+      expect(key).toMatch(/^opencode-go-openai-[0-9a-f]{8}$/)
+    }
+
+    // Adding/removing modelY never changes modelX's route key.
+    const xKeySolo = [...planXOnly!.overflowProfiles.keys()][0]
+    const xKeyPaired = entriesXY.find(([, url]) => url === 'https://x.example/v1')?.[0]
+    expect(xKeySolo).toBe(xKeyPaired)
   })
 
   it('keeps per-model maxTokens when models in an overflow bucket have different output limits', () => {
@@ -423,7 +526,7 @@ describe('sync planning', () => {
     expect(both?.api).toBe('google-generative-ai')
     expect(both?.baseURL).toBe('https://opencode.ai/inference/go/google/v1beta')
 
-    // Fall back to interactions URL only when generate-content is absent.
+    // Fall back to interactions URL when generate-content is absent or has a blank/missing base_url (#2).
     const interactionsOnly = resolveOverflowProtocol({
       id: 'gemini-interactions-only',
       recommended_api: 'interactions',
@@ -433,6 +536,27 @@ describe('sync planning', () => {
     })
     expect(interactionsOnly?.api).toBe('google-generative-ai')
     expect(interactionsOnly?.baseURL).toBe('https://opencode.ai/inference/go/interactions/v1beta')
+
+    const emptyGenerateContent = resolveOverflowProtocol({
+      id: 'gemini-empty-gc',
+      recommended_api: 'interactions',
+      api: {
+        'generate-content': { base_url: '   ' },
+        interactions: { base_url: 'https://alt-interactions.example/go/google/v1beta' },
+      },
+    })
+    expect(emptyGenerateContent?.api).toBe('google-generative-ai')
+    expect(emptyGenerateContent?.baseURL).toBe('https://alt-interactions.example/go/google/v1beta')
+
+    // Missing recommended_api also falls back to interactions (#2).
+    const noRecInteractions = resolveOverflowProtocol({
+      id: 'gemini-no-rec',
+      api: {
+        interactions: { base_url: 'https://alt-interactions.example/go/google/v1beta' },
+      },
+    })
+    expect(noRecInteractions?.api).toBe('google-generative-ai')
+    expect(noRecInteractions?.baseURL).toBe('https://alt-interactions.example/go/google/v1beta')
   })
 })
 
