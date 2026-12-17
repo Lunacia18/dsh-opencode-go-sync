@@ -20,14 +20,30 @@ DeepSeek Harness（DSH）跨平台插件（支持 Windows / Linux / macOS）：�
 - 如果还没配置密钥：建议**先在 DSH「设置 → 模型」里添加 `opencode-go` 并填好 API Key**，再安装本插件（因为安装本插件后 `opencode-go` 会由插件接管；若日后需要更换密钥，可在设置页暂时关闭 `dsh-opencode-go-sync` 的 `enabled`，在模型页改完 Key 再重新开启）。
 - 如果你是通过系统环境变量 `OPENCODE_API_KEY` 鉴权的：安装后在 DSH 设置页打开 `dsh-opencode-go-sync`，将 `apiKeyEnv` 改为 `OPENCODE_API_KEY`（或留空以走原生环境发现）。
 
-### 2. 安装 `.tgz` 插件包
-打开终端（Windows 可用 PowerShell 或 CMD），进入 `dsh-opencode-go-sync-0.2.1.tgz` 所在目录（建议放在长期保留的目录，不要删掉 `.tgz` 原文件），执行：
+### 2. 安装插件包（标准 npm/DSH `.tgz` 包）
 
+#### 方式一：通过 DSH Web 界面一键安装（推荐）
+1. 打开 DSH Web 侧栏 **插件 → 添加插件**；
+2. 粘贴 GitHub Release 的 `.tgz` 直链（无需手动下载，也不用保留本地文件）：
+   ```text
+   https://github.com/Lunacia18/dsh-opencode-go-sync/releases/download/v0.2.1/dsh-opencode-go-sync-0.2.1.tgz
+   ```
+3. 点击安装，完成后点击 **立即启用**。
+
+#### 方式二：通过命令行直接从 Release 直链安装
 ```bash
-dsh plugin --profile web add ./dsh-opencode-go-sync-0.2.1.tgz
+dsh plugin --profile web add https://github.com/Lunacia18/dsh-opencode-go-sync/releases/download/v0.2.1/dsh-opencode-go-sync-0.2.1.tgz
 ```
 
-*(若使用其他 profile 如 `tui`，把 `--profile web` 换成对应名称。)*
+#### 方式三：离线 / 本地 `.tgz` 导入（适合无法直连 GitHub 的环境）
+从 [Releases](https://github.com/Lunacia18/dsh-opencode-go-sync/releases) 下载 `dsh-opencode-go-sync-0.2.1.tgz` 到一个**长期保留**的目录（不要删掉原文件），然后任选其一：
+- **DSH Web 界面**：侧栏 **插件 → 添加插件**，输入该 `.tgz` 的**本地绝对路径**（例如 Windows 下 `C:\Users\你的用户名\.dsh\plugins\dsh-opencode-go-sync-0.2.1.tgz`，Linux/macOS 下 `/path/to/dsh-opencode-go-sync-0.2.1.tgz`）；
+- **命令行**：进入 `.tgz` 所在目录执行：
+  ```bash
+  dsh plugin --profile web add ./dsh-opencode-go-sync-0.2.1.tgz
+  ```
+
+*(若使用其他 profile 如 `tui`，把 `--profile web` 换成对应名称。注意：由于仓库本身不提交 `dist/` 编译产物，请安装 Release 中的 `.tgz` 包而不是直接粘贴裸 GitHub 仓库地址。)*
 
 ### 3. 重启一次 DSH
 安装完成后重启 `dsh web`（或重启你的 DSH 进程）即可生效。之后每隔 60 分钟自动热同步，无需再重启。

@@ -2,11 +2,28 @@
   "name": "dsh-opencode-go-sync",
   "version": "0.2.1",
   "description": "Automatically syncs OpenCode Go live model metadata (names, limits, retired models, and newly launched models) into DSH via piAiProviders.",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "opencode-go",
+    "pi-ai"
+  ],
+  "homepage": "https://github.com/Lunacia18/dsh-opencode-go-sync#readme",
+  "bugs": {
+    "url": "https://github.com/Lunacia18/dsh-opencode-go-sync/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lunacia18/dsh-opencode-go-sync.git"
+  },
+  "author": "Lunacia18",
   "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=24",
+    "dsh": ">=0.3.0-rc.2"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -21,9 +38,11 @@
   "files": [
     "dist",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
