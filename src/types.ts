@@ -54,6 +54,7 @@ export interface PiAiProviderProfile {
   displayName?: string
   api?: string
   baseURL?: string
+  defaultMaxTokens?: number
   models?: PiAiModelProfile[]
 }
 
@@ -78,6 +79,7 @@ export interface LiveApiInfo {
 export interface LiveReasoningCapabilities {
   readonly supported?: unknown
   readonly effort?: unknown
+  readonly toggle?: unknown
 }
 
 export interface LiveModelCapabilities {
@@ -142,12 +144,13 @@ export interface SyncPlanStats {
   readonly keptCount: number
   readonly prunedIds: readonly string[]
   readonly updatedIds: readonly string[]
+  readonly skippedNewIds: readonly string[]
   readonly newByRoute: Readonly<Record<string, readonly string[]>>
 }
 
 export interface SyncPlan {
   readonly primaryProfile: PiAiProviderProfile
-  readonly overflowProfiles: ReadonlyMap<OverflowProviderId, PiAiProviderProfile>
+  readonly overflowProfiles: ReadonlyMap<string, PiAiProviderProfile>
   readonly stats: SyncPlanStats
 }
 
@@ -179,6 +182,7 @@ export interface LlmService {
 export interface PluginLogger {
   info(message: string, ...args: unknown[]): void
   warn(message: string, ...args: unknown[]): void
+  debug?(message: string, ...args: unknown[]): void
 }
 
 export type EffectDisposer = () => void | Promise<void>

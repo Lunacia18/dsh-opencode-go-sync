@@ -11,7 +11,7 @@ DeepSeek Harness（DSH）跨平台插件（支持 Windows / Linux / macOS）：�
   - 后续升级 DSH 后，若内置 `pi-ai` 已收录这些模型，辅助路由会自动收缩/注销，模型归入主路由 `opencode-go`。
 - **热更新 & 离线兜底**：
   - 启动时先应用本地缓存（`~/.dsh/cache/opencode-go-models.json`，Windows 下为 `%USERPROFILE%\.dsh\cache\opencode-go-models.json`），随后异步拉取最新线上目录并每小时（可配）热刷新；断网时自动保留当前可用目录。
-  - 若线上返回为空或与内置目录零交集，自动放弃替换以防上游故障清空路由；响应体限制为 4 MiB（含流式字节计数上限）。
+  - 若线上返回为空、与内置目录零交集或主路由应用失败，自动放弃替换并**保留既有磁盘缓存**，防止上游故障清空路由或污染离线兜底；响应体限制为 4 MiB（含流式字节计数上限）。
 
 ## 安装步骤（Windows / Linux / macOS 通用）
 
@@ -21,10 +21,10 @@ DeepSeek Harness（DSH）跨平台插件（支持 Windows / Linux / macOS）：�
 - 如果你是通过系统环境变量 `OPENCODE_API_KEY` 鉴权的：安装后在 DSH 设置页打开 `dsh-opencode-go-sync`，将 `apiKeyEnv` 改为 `OPENCODE_API_KEY`（或留空以走原生环境发现）。
 
 ### 2. 安装 `.tgz` 插件包
-打开终端（Windows 可用 PowerShell 或 CMD），进入 `dsh-opencode-go-sync-0.2.0.tgz` 所在目录（建议放在长期保留的目录，不要删掉 `.tgz` 原文件），执行：
+打开终端（Windows 可用 PowerShell 或 CMD），进入 `dsh-opencode-go-sync-0.2.1.tgz` 所在目录（建议放在长期保留的目录，不要删掉 `.tgz` 原文件），执行：
 
 ```bash
-dsh plugin --profile web add ./dsh-opencode-go-sync-0.2.0.tgz
+dsh plugin --profile web add ./dsh-opencode-go-sync-0.2.1.tgz
 ```
 
 *(若使用其他 profile 如 `tui`，把 `--profile web` 换成对应名称。)*

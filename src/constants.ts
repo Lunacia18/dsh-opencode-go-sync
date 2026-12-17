@@ -1,4 +1,4 @@
-import type { OverflowRouteSpec, OverflowWireApi } from './types.ts'
+import type { OverflowRouteSpec, OverflowWireApi, PiAiReasoningEfforts } from './types.ts'
 
 export const PLUGIN_NAME = 'opencode-go-sync'
 export const LLM_PI_AI_NAMESPACE = 'llm-pi-ai'
@@ -18,6 +18,18 @@ export const MIN_REQUEST_TIMEOUT_MS = 1_000
 export const MAX_REQUEST_TIMEOUT_MS = 60_000
 
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+/**
+ * Default reasoning levels matching pi-ai's `getSupportedThinkingLevels` when a
+ * reasoning model omits `thinkingLevelMap` (the five base levels, without `xhigh`/`max`).
+ */
+export const DEFAULT_REASONING_EFFORTS: Readonly<PiAiReasoningEfforts> = Object.freeze({
+  off: null,
+  minimal: 'minimal',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+})
 
 export const OVERFLOW_ROUTES: Readonly<Record<OverflowWireApi, OverflowRouteSpec>> = Object.freeze({
   'openai-completions': Object.freeze({

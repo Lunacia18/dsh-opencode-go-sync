@@ -1,5 +1,7 @@
+import crypto from 'node:crypto'
 import {
   DEFAULT_DISPLAY_NAME,
+  DEFAULT_REASONING_EFFORTS,
   FALLBACK_OVERFLOW_API_KEY_ENV,
   OVERFLOW_ROUTES,
 } from './constants.ts'
@@ -99,43 +101,90 @@ export function resolveOverflowProtocol(
   const apis = isRecord(liveModel?.api) ? liveModel.api : {}
 
   const chatCompletions = readApiInfo(apis, 'chat-completions')
-  if (rec === 'chat-completions' || (!rec && chatCompletions !== undefined)) {
+  const responses = readApiInfo(apis, 'responses')
+  const messages = readApiInfo(apis, 'messages')
+  const generateContent = readApiInfo(apis, 'generate-content')
+
+  if (rec !== undefined) {
+    if (rec === 'chat-completions') {
+      const spec = OVERFLOW_ROUTES['openai-completions']
+      return {
+        ...spec,
+        baseURL: normalizeBaseUrl(chatCompletions?.base_url, spec.api, spec.defaultBaseURL),
+        apiInfo: chatCompletions,
+      }
+    }
+    if (rec === 'responses') {
+      const spec = OVERFLOW_ROUTES['openai-responses']
+      return {
+        ...spec,
+        baseURL: normalizeBaseUrl(responses?.base_url, spec.api, spec.defaultBaseURL),
+        apiInfo: responses,
+      }
+    }
+    if (rec === 'messages') {
+      const spec = OVERFLOW_ROUTES['anthropic-messages']
+      return {
+        ...spec,
+        baseURL: normalizeBaseUrl(messages?.base_url, spec.api, spec.defaultBaseURL),
+        apiInfo: messages,
+      }
+    }
+    if (rec === 'generate-content') {
+      const spec = OVERFLOW_ROUTES['google-generative-ai']
+      return {
+        ...spec,
+        baseURL: normalizeBaseUrl(generateContent?.base_url, spec.api, spec.defaultBaseURL),
+        apiInfo: generateContent,
+      }
+    }
+    if (rec === 'interactions') {
+      // dsh-llm-pi-ai does not expose `google-interactions` (only `google-generative-ai`).
+      // Prefer `generate-content`'s base_url when present because it actually serves the
+      // `google-generative-ai` wire protocol; fall back to `interactions` only if absent.
+      const spec = OVERFLOW_ROUTES['google-generative-ai']
+      const info = generateContent ?? readApiInfo(apis, 'interactions')
+      return {
+        ...spec,
+        baseURL: normalizeBaseUrl(info?.base_url, spec.api, spec.defaultBaseURL),
+        apiInfo: info,
+      }
+    }
+    // Never silently reclassify an unknown recommended_api (e.g. a non-chat protocol)
+    // just because an auxiliary entry happens to appear under `api`.
+    return undefined
+  }
+
+  if (chatCompletions !== undefined) {
     const spec = OVERFLOW_ROUTES['openai-completions']
     return {
       ...spec,
-      baseURL: normalizeBaseUrl(chatCompletions?.base_url, spec.api, spec.defaultBaseURL),
+      baseURL: normalizeBaseUrl(chatCompletions.base_url, spec.api, spec.defaultBaseURL),
       apiInfo: chatCompletions,
     }
   }
-
-  const responses = readApiInfo(apis, 'responses')
-  if (rec === 'responses' || (!rec && responses !== undefined)) {
+  if (responses !== undefined) {
     const spec = OVERFLOW_ROUTES['openai-responses']
     return {
       ...spec,
-      baseURL: normalizeBaseUrl(responses?.base_url, spec.api, spec.defaultBaseURL),
+      baseURL: normalizeBaseUrl(responses.base_url, spec.api, spec.defaultBaseURL),
       apiInfo: responses,
     }
   }
-
-  const messages = readApiInfo(apis, 'messages')
-  if (rec === 'messages' || (!rec && messages !== undefined)) {
+  if (messages !== undefined) {
     const spec = OVERFLOW_ROUTES['anthropic-messages']
     return {
       ...spec,
-      baseURL: normalizeBaseUrl(messages?.base_url, spec.api, spec.defaultBaseURL),
+      baseURL: normalizeBaseUrl(messages.base_url, spec.api, spec.defaultBaseURL),
       apiInfo: messages,
     }
   }
-
-  const generateContent = readApiInfo(apis, 'generate-content')
-  if (rec === 'generate-content' || rec === 'interactions' || generateContent !== undefined) {
+  if (generateContent !== undefined) {
     const spec = OVERFLOW_ROUTES['google-generative-ai']
-    const info = generateContent ?? readApiInfo(apis, 'interactions')
     return {
       ...spec,
-      baseURL: normalizeBaseUrl(info?.base_url, spec.api, spec.defaultBaseURL),
-      apiInfo: info,
+      baseURL: normalizeBaseUrl(generateContent.base_url, spec.api, spec.defaultBaseURL),
+      apiInfo: generateContent,
     }
   }
 
@@ -144,7 +193,11 @@ export function resolveOverflowProtocol(
 
 /**
  * Translate live `capabilities.reasoning.effort` into `dsh-llm-pi-ai`'s `reasoningEfforts` dict.
- * Returns `undefined` when no valid thinking level beyond `"off"` is declared.
+ *
+ * When `supported === true` and `effort` is missing or empty, returns the five base levels
+ * matching `pi-ai`'s default for reasoning models without `thinkingLevelMap` (otherwise DSH
+ * marks hand-declared models as `reasoning: false`). When `effort` is explicitly declared as a
+ * non-empty list containing no active thinking level beyond `"off"`, returns `undefined`.
  */
 export function buildReasoningEfforts(
   liveModel: Partial<LiveModelRecord> | null | undefined,
@@ -152,7 +205,12 @@ export function buildReasoningEfforts(
 ): PiAiReasoningEfforts | undefined {
   const reasoning = liveModel?.capabilities?.reasoning
   if (!isRecord(reasoning) || reasoning.supported !== true) return undefined
+
   const rawEfforts = Array.isArray(reasoning.effort) ? reasoning.effort : []
+  if (rawEfforts.length === 0) {
+    return { ...DEFAULT_REASONING_EFFORTS }
+  }
+
   const efforts: PiAiReasoningEfforts = {}
   let hasActiveLevel = false
 
@@ -160,6 +218,10 @@ export function buildReasoningEfforts(
     if (typeof raw !== 'string') continue
     const normalized = raw.trim().toLowerCase()
     if (api === 'google-generative-ai') {
+      if (normalized === 'none' || normalized === 'off') {
+        efforts.off = null
+        continue
+      }
       if (isGeminiThinkingLevel(normalized)) {
         efforts[normalized] = normalized
         hasActiveLevel = true
@@ -194,24 +256,58 @@ export function buildOverflowCompat(
     supportsStrictMode: true,
     maxTokensField: 'max_tokens',
   }
-  const compatibility = isRecord(apiInfo?.compatibility) ? apiInfo.compatibility : undefined
-  if (compatibility?.reasoning_field === 'reasoning_content') {
-    compat.requiresReasoningContentOnAssistantMessages = true
-  }
   const id = String(liveModel?.id ?? '').toLowerCase()
   const family = String(liveModel?.family ?? '').toLowerCase()
-  if (id.startsWith('deepseek') || family.startsWith('deepseek')) {
+  const isDeepSeek = id.startsWith('deepseek') || family.startsWith('deepseek')
+  const compatibility = isRecord(apiInfo?.compatibility) ? apiInfo.compatibility : undefined
+  // Align with pi-ai's builtin opencode-go catalog: only DeepSeek models enable
+  // `requiresReasoningContentOnAssistantMessages` even when other families report
+  // `reasoning_field: "reasoning_content"`.
+  if (isDeepSeek && compatibility?.reasoning_field === 'reasoning_content') {
+    compat.requiresReasoningContentOnAssistantMessages = true
+  }
+  if (isDeepSeek) {
     compat.thinkingFormat = 'deepseek'
   }
   return compat
 }
 
+function shortUrlHash(url: string): string {
+  return crypto.createHash('sha256').update(url).digest('hex').slice(0, 8)
+}
+
+function formatEndpointLabel(url: string, canonicalUrl: string): string {
+  try {
+    const parsed = new URL(url)
+    const canonical = new URL(canonicalUrl)
+    const pathname = parsed.pathname.replace(/\/+$/, '')
+    if (parsed.host !== canonical.host) {
+      return parsed.host
+    }
+    return pathname.length > 0 ? `${parsed.host}${pathname}` : parsed.host
+  } catch {
+    return shortUrlHash(url)
+  }
+}
+
+function resolveUniformOutput(outputs: readonly (number | undefined)[]): number | undefined {
+  if (outputs.length === 0) return undefined
+  const first = outputs[0]
+  if (first === undefined) return undefined
+  for (let i = 1; i < outputs.length; i++) {
+    if (outputs[i] !== first) return undefined
+  }
+  return first
+}
+
 interface OverflowBucket {
-  readonly provider: OverflowProviderId
+  readonly baseProvider: OverflowProviderId
   readonly displayName: string
   readonly api: OverflowWireApi
   readonly baseURL: string
+  readonly defaultBaseURL: string
   readonly models: PiAiModelProfile[]
+  readonly outputs: Array<number | undefined>
 }
 
 /**
@@ -291,26 +387,38 @@ export function buildSyncPlan({ builtinModels, liveModels, config }: BuildSyncPl
     models: primaryModels,
   }
 
-  const overflowProfiles = new Map<OverflowProviderId, PiAiProviderProfile>()
+  const overflowProfiles = new Map<string, PiAiProviderProfile>()
   const newByRoute: Record<string, string[]> = {}
+  const skippedNewIds: string[] = []
 
   if (config.syncNewModels) {
-    const grouped = new Map<OverflowProviderId, OverflowBucket>()
+    const byProtocol = new Map<OverflowProviderId, Map<string, OverflowBucket>>()
     for (const live of chatModels) {
       if (builtinIds.has(live.id)) continue
       const resolved = resolveOverflowProtocol(live)
-      if (resolved === undefined) continue
+      if (resolved === undefined) {
+        skippedNewIds.push(live.id)
+        continue
+      }
 
-      let bucket = grouped.get(resolved.provider)
+      let byUrl = byProtocol.get(resolved.provider)
+      if (byUrl === undefined) {
+        byUrl = new Map<string, OverflowBucket>()
+        byProtocol.set(resolved.provider, byUrl)
+      }
+
+      let bucket = byUrl.get(resolved.baseURL)
       if (bucket === undefined) {
         bucket = {
-          provider: resolved.provider,
+          baseProvider: resolved.provider,
           displayName: resolved.displayName,
           api: resolved.api,
           baseURL: resolved.baseURL,
+          defaultBaseURL: resolved.defaultBaseURL,
           models: [],
+          outputs: [],
         }
-        grouped.set(resolved.provider, bucket)
+        byUrl.set(resolved.baseURL, bucket)
       }
 
       const modelEntry: PiAiModelProfile = { id: live.id }
@@ -333,19 +441,53 @@ export function buildSyncPlan({ builtinModels, liveModels, config }: BuildSyncPl
       if (compat !== undefined) modelEntry.compat = compat
 
       bucket.models.push(modelEntry)
+      bucket.outputs.push(liveOutput)
     }
 
-    for (const [provider, bucket] of grouped) {
-      if (bucket.models.length === 0) continue
-      overflowProfiles.set(provider, {
-        // Hand-declared overflow routes have no native pi-ai env discovery, so fall back to OPENCODE_API_KEY when blank.
-        apiKeyEnv: apiKeyEnv ?? FALLBACK_OVERFLOW_API_KEY_ENV,
-        displayName: bucket.displayName,
-        api: bucket.api,
-        baseURL: bucket.baseURL,
-        models: bucket.models,
-      })
-      newByRoute[provider] = bucket.models.map(model => model.id)
+    for (const byUrl of byProtocol.values()) {
+      const buckets = [...byUrl.values()].filter(bucket => bucket.models.length > 0)
+      if (buckets.length === 0) continue
+
+      // Keep the canonical route id for the protocol's defaultBaseURL (when present) so
+      // response ordering never causes existing route keys to churn.
+      const canonical =
+        buckets.find(bucket => bucket.baseURL === bucket.defaultBaseURL) ?? buckets[0]!
+      const orderedBuckets = [
+        canonical,
+        ...buckets
+          .filter(bucket => bucket !== canonical)
+          .sort((left, right) => left.baseURL.localeCompare(right.baseURL)),
+      ]
+
+      for (const bucket of orderedBuckets) {
+        const isCanonical = bucket === canonical
+        const provider = isCanonical
+          ? bucket.baseProvider
+          : `${bucket.baseProvider}-${shortUrlHash(bucket.baseURL)}`
+        const routeDisplayName = isCanonical
+          ? bucket.displayName
+          : `${bucket.displayName} · ${formatEndpointLabel(bucket.baseURL, canonical.baseURL)}`
+
+        // When every model in the bucket shares the same output limit, declare it via
+        // route-level `defaultMaxTokens` so dsh-llm-pi-ai sizes the models without turning
+        // each entry's `maxTokens` into a per-request `configuredMaxTokens` cap.
+        const uniformOutput = resolveUniformOutput(bucket.outputs)
+        const models =
+          uniformOutput === undefined
+            ? bucket.models
+            : bucket.models.map(({ maxTokens: _omitted, ...rest }) => rest)
+
+        overflowProfiles.set(provider, {
+          // Hand-declared overflow routes have no native pi-ai env discovery, so fall back to OPENCODE_API_KEY when blank.
+          apiKeyEnv: apiKeyEnv ?? FALLBACK_OVERFLOW_API_KEY_ENV,
+          displayName: routeDisplayName,
+          api: bucket.api,
+          baseURL: bucket.baseURL,
+          ...(uniformOutput === undefined ? {} : { defaultMaxTokens: uniformOutput }),
+          models,
+        })
+        newByRoute[provider] = models.map(model => model.id)
+      }
     }
   }
 
@@ -358,6 +500,7 @@ export function buildSyncPlan({ builtinModels, liveModels, config }: BuildSyncPl
       keptCount: primaryModels.length,
       prunedIds,
       updatedIds,
+      skippedNewIds,
       newByRoute,
     },
   }

@@ -43,6 +43,7 @@ export function createSyncRuntime(
   const ac = new AbortController()
 
   let builtinModels: readonly BuiltinModel[] | null = null
+  let warnedEmptyBuiltin = false
   let lastSummary = ''
   let active = true
   let inFlight = false
@@ -60,7 +61,7 @@ export function createSyncRuntime(
     serialized.clear()
   }
 
-  const applyRoutes = (desiredRoutes: ReadonlyMap<string, PiAiProviderProfile>): void => {
+  const applyRoutes = (desiredRoutes: ReadonlyMap<string, PiAiProviderProfile>): boolean => {
     // Withdraw any overflow routes no longer needed (e.g. after a dsh-update adds models to pi-ai).
     for (const [provider, handle] of [...handles.entries()]) {
       if (!desiredRoutes.has(provider)) {
@@ -74,6 +75,7 @@ export function createSyncRuntime(
       }
     }
 
+    let primaryOk = true
     for (const [provider, profile] of desiredRoutes) {
       const nextJson = JSON.stringify(profile)
       if (serialized.get(provider) === nextJson) continue
@@ -88,9 +90,11 @@ export function createSyncRuntime(
         }
         serialized.set(provider, nextJson)
       } catch (error) {
+        if (provider === PRIMARY_PROVIDER) primaryOk = false
         ctx.logger.warn(`${PLUGIN_NAME}: failed to apply route "${provider}" (${formatErrorMessage(error)})`)
       }
     }
+    return primaryOk
   }
 
   const applyLiveModels = (liveModels: readonly LiveChatModel[], source: SyncSource): boolean => {
@@ -103,13 +107,14 @@ export function createSyncRuntime(
     for (const [provider, profile] of plan.overflowProfiles) {
       desired.set(provider, profile)
     }
-    applyRoutes(desired)
+    if (!applyRoutes(desired)) return false
 
     const { stats } = plan
     const summary = JSON.stringify({
       kept: stats.keptCount,
       updated: stats.updatedIds,
       pruned: stats.prunedIds,
+      skipped: stats.skippedNewIds,
       newByRoute: stats.newByRoute,
     })
     if (summary !== lastSummary) {
@@ -123,20 +128,64 @@ export function createSyncRuntime(
         + (stats.prunedIds.length > 0 ? `, pruned=[${stats.prunedIds.join(', ')}]` : '')
         + (extras.length > 0 ? `, extra routes: ${extras}` : ''),
       )
+      if (stats.skippedNewIds.length > 0) {
+        ctx.logger.debug?.(
+          `${PLUGIN_NAME} (${source}): skipped new chat models with unsupported recommended_api: [${stats.skippedNewIds.join(', ')}]`,
+        )
+      }
     }
     return true
+  }
+
+  const ensureBuiltinModels = async (source: 'init' | SyncReason): Promise<boolean> => {
+    if (builtinModels !== null && builtinModels.length > 0) return true
+    try {
+      const discovered = await ctx.llm.discoverModels(
+        LLM_PI_AI_NAMESPACE,
+        { provider: PRIMARY_PROVIDER },
+        ac.signal,
+      )
+      if (!active) return false
+      if (discovered.length === 0) {
+        builtinModels = null
+        if (!warnedEmptyBuiltin) {
+          warnedEmptyBuiltin = true
+          ctx.logger.warn(
+            `${PLUGIN_NAME} (${source}): builtin opencode-go catalog is empty; will retry on next sync`,
+          )
+        }
+        return false
+      }
+      builtinModels = discovered
+      warnedEmptyBuiltin = false
+      return true
+    } catch (error) {
+      if (!active || ac.signal.aborted) return false
+      ctx.logger.warn(
+        `${PLUGIN_NAME} (${source}): failed to read builtin opencode-go catalog (${formatErrorMessage(error)}); will retry on next sync`,
+      )
+      return false
+    }
+  }
+
+  const applyCachedSnapshot = (): void => {
+    const cached = readCachedModels(cachePath)
+    if (cached === null) return
+    try {
+      applyLiveModels(cached, 'cache')
+    } catch (error) {
+      ctx.logger.warn(`${PLUGIN_NAME} (cache): failed to apply cached snapshot (${formatErrorMessage(error)})`)
+    }
   }
 
   const syncFromRemote = async (reason: SyncReason): Promise<void> => {
     if (!active || inFlight) return
     inFlight = true
     try {
-      if (builtinModels === null) {
-        builtinModels = await ctx.llm.discoverModels(
-          LLM_PI_AI_NAMESPACE,
-          { provider: PRIMARY_PROVIDER },
-          ac.signal,
-        )
+      const hadBuiltin = builtinModels !== null && builtinModels.length > 0
+      if (!hadBuiltin) {
+        if (!(await ensureBuiltinModels(reason))) return
+        applyCachedSnapshot()
       }
       const liveModels = await fetchLiveModels(config.modelsUrl, {
         timeoutMs: config.requestTimeoutMs,
@@ -144,8 +193,13 @@ export function createSyncRuntime(
         fetchImpl,
       })
       if (!active) return
-      writeCachedModels(cachePath, liveModels)
-      applyLiveModels(liveModels, reason)
+      if (applyLiveModels(liveModels, reason)) {
+        writeCachedModels(cachePath, liveModels)
+      } else {
+        ctx.logger.warn(
+          `${PLUGIN_NAME} (${reason}): live response produced no applicable sync plan; keeping current catalog and cache`,
+        )
+      }
     } catch (error) {
       if (!active || ac.signal.aborted) return
       ctx.logger.warn(
@@ -157,28 +211,10 @@ export function createSyncRuntime(
   }
 
   const init = async (): Promise<void> => {
-    try {
-      builtinModels = await ctx.llm.discoverModels(
-        LLM_PI_AI_NAMESPACE,
-        { provider: PRIMARY_PROVIDER },
-        ac.signal,
-      )
-      if (!active) return
-      const cached = readCachedModels(cachePath)
-      if (cached !== null) {
-        try {
-          applyLiveModels(cached, 'cache')
-        } catch (error) {
-          ctx.logger.warn(`${PLUGIN_NAME} (cache): failed to apply cached snapshot (${formatErrorMessage(error)})`)
-        }
-      }
-    } catch (error) {
-      if (!active || ac.signal.aborted) return
-      ctx.logger.warn(`${PLUGIN_NAME}: failed to read builtin opencode-go catalog (${formatErrorMessage(error)})`)
-      return
+    if (await ensureBuiltinModels('init')) {
+      applyCachedSnapshot()
+      await syncFromRemote('startup')
     }
-
-    await syncFromRemote('startup')
     if (!active) return
     const intervalMs = Math.max(MIN_REFRESH_INTERVAL_MINUTES, config.refreshIntervalMinutes) * 60_000
     timer = setInterval(() => {

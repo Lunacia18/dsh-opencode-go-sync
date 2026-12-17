@@ -3,8 +3,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  buildOverflowCompat,
   buildReasoningEfforts,
   buildSyncPlan,
+  DEFAULT_REASONING_EFFORTS,
   defaultCachePath,
   deriveInputModalities,
   extractChatModels,
@@ -160,12 +162,12 @@ describe('sync planning', () => {
     const openaiExtra = plan.overflowProfiles.get('opencode-go-openai')
     expect(openaiExtra?.api).toBe('openai-completions')
     expect(openaiExtra?.baseURL).toBe('https://opencode.ai/inference/go/openai/v1')
+    expect(openaiExtra?.defaultMaxTokens).toBe(384_000)
     expect(openaiExtra?.models).toEqual([
       {
         id: 'deepseek-v4.1-flash-fast',
         name: 'DeepSeek V4.1 Flash 1214 Fast',
         contextWindow: 1_000_000,
-        maxTokens: 384_000,
         input: ['text', 'image'],
         reasoningEfforts: { low: 'low', high: 'high', max: 'max' },
         compat: {
@@ -180,7 +182,9 @@ describe('sync planning', () => {
 
     const responsesExtra = plan.overflowProfiles.get('opencode-go-responses')
     expect(responsesExtra?.api).toBe('openai-responses')
+    expect(responsesExtra?.defaultMaxTokens).toBe(270_000)
     expect(responsesExtra?.models?.[0]?.id).toBe('muse-ember-1.1')
+    expect(responsesExtra?.models?.[0]?.maxTokens).toBeUndefined()
     expect(responsesExtra?.models?.[0]?.reasoningEfforts).toEqual({
       minimal: 'minimal',
       low: 'low',
@@ -228,7 +232,7 @@ describe('sync planning', () => {
     expect(plan).toBeNull()
   })
 
-  it('strips trailing /v1 for Anthropic and filters Gemini reasoning levels', () => {
+  it('strips trailing /v1 for Anthropic and preserves Gemini off/none while filtering max', () => {
     const anthropic = resolveOverflowProtocol({
       id: 'claude-next',
       recommended_api: 'messages',
@@ -241,7 +245,19 @@ describe('sync planning', () => {
       { capabilities: { reasoning: { supported: true, effort: ['none', 'low', 'high', 'max'] } } },
       'google-generative-ai',
     )
-    expect(geminiEfforts).toEqual({ low: 'low', high: 'high' })
+    expect(geminiEfforts).toEqual({ off: null, low: 'low', high: 'high' })
+
+    const geminiOff = buildReasoningEfforts(
+      { capabilities: { reasoning: { supported: true, effort: ['off', 'medium'] } } },
+      'google-generative-ai',
+    )
+    expect(geminiOff).toEqual({ off: null, medium: 'medium' })
+
+    const geminiOnlyNone = buildReasoningEfforts(
+      { capabilities: { reasoning: { supported: true, effort: ['none'] } } },
+      'google-generative-ai',
+    )
+    expect(geminiOnlyNone).toBeUndefined()
 
     const openaiEfforts = buildReasoningEfforts(
       { capabilities: { reasoning: { supported: true, effort: ['none', 'low'] } } },
@@ -254,6 +270,169 @@ describe('sync planning', () => {
       'openai-completions',
     )
     expect(onlyOff).toBeUndefined()
+  })
+
+  it('falls back to DEFAULT_REASONING_EFFORTS when reasoning.supported is true without effort list', () => {
+    expect(
+      buildReasoningEfforts({ capabilities: { reasoning: { supported: true } } }, 'openai-completions'),
+    ).toEqual(DEFAULT_REASONING_EFFORTS)
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, effort: [] } } },
+        'google-generative-ai',
+      ),
+    ).toEqual(DEFAULT_REASONING_EFFORTS)
+    expect(
+      buildReasoningEfforts(
+        { capabilities: { reasoning: { supported: true, toggle: true } } },
+        'anthropic-messages',
+      ),
+    ).toEqual(DEFAULT_REASONING_EFFORTS)
+    expect(
+      buildReasoningEfforts({ capabilities: { reasoning: { supported: false } } }, 'openai-completions'),
+    ).toBeUndefined()
+  })
+
+  it('splits overflow models with the same protocol but different base_url into separate routes, keeping defaultBaseURL canonical', () => {
+    const plan = buildSyncPlan({
+      builtinModels: SAMPLE_BUILTIN,
+      liveModels: {
+        data: [
+          { id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 1214' },
+          // Deliberately put the non-default endpoint first to ensure canonical naming is order-independent.
+          {
+            id: 'new-alt-base',
+            type: 'chat',
+            name: 'New Alt Base',
+            recommended_api: 'chat-completions',
+            api: { 'chat-completions': { base_url: 'https://other.example/openai/v1' } },
+          },
+          {
+            id: 'new-default-base',
+            type: 'chat',
+            name: 'New Default Base',
+            recommended_api: 'chat-completions',
+            api: { 'chat-completions': { base_url: 'https://opencode.ai/inference/go/openai/v1' } },
+          },
+        ],
+      },
+      config: BASE_CONFIG,
+    })
+    expect(plan).not.toBeNull()
+    if (!plan) return
+
+    const keys = [...plan.overflowProfiles.keys()]
+    expect(keys).toHaveLength(2)
+    expect(keys).toContain('opencode-go-openai')
+
+    const canonical = plan.overflowProfiles.get('opencode-go-openai')
+    expect(canonical?.baseURL).toBe('https://opencode.ai/inference/go/openai/v1')
+    expect(canonical?.models?.map(m => m.id)).toEqual(['new-default-base'])
+
+    const altKey = keys.find(key => key !== 'opencode-go-openai')!
+    expect(altKey).toMatch(/^opencode-go-openai-[0-9a-f]{8}$/)
+    const alt = plan.overflowProfiles.get(altKey)
+    expect(alt?.baseURL).toBe('https://other.example/openai/v1')
+    expect(alt?.displayName).toContain('other.example')
+    expect(alt?.models?.map(m => m.id)).toEqual(['new-alt-base'])
+  })
+
+  it('keeps per-model maxTokens when models in an overflow bucket have different output limits', () => {
+    const plan = buildSyncPlan({
+      builtinModels: SAMPLE_BUILTIN,
+      liveModels: {
+        data: [
+          { id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 1214' },
+          {
+            id: 'new-small',
+            type: 'chat',
+            limit: { context: 128_000, output: 16_384 },
+            recommended_api: 'chat-completions',
+          },
+          {
+            id: 'new-large',
+            type: 'chat',
+            limit: { context: 1_000_000, output: 384_000 },
+            recommended_api: 'chat-completions',
+          },
+        ],
+      },
+      config: BASE_CONFIG,
+    })
+    const openai = plan?.overflowProfiles.get('opencode-go-openai')
+    expect(openai?.defaultMaxTokens).toBeUndefined()
+    expect(openai?.models?.map(m => [m.id, m.maxTokens])).toEqual([
+      ['new-small', 16_384],
+      ['new-large', 384_000],
+    ])
+  })
+
+  it('only sets requiresReasoningContentOnAssistantMessages for DeepSeek models', () => {
+    const apiInfo = { compatibility: { reasoning_field: 'reasoning_content' } }
+    expect(buildOverflowCompat({ id: 'glm-6', family: 'glm' }, 'openai-completions', apiInfo)).toEqual({
+      supportsStore: false,
+      supportsStrictMode: true,
+      maxTokensField: 'max_tokens',
+    })
+    expect(buildOverflowCompat({ id: 'deepseek-v5' }, 'openai-completions', apiInfo)).toEqual({
+      supportsStore: false,
+      supportsStrictMode: true,
+      maxTokensField: 'max_tokens',
+      requiresReasoningContentOnAssistantMessages: true,
+      thinkingFormat: 'deepseek',
+    })
+  })
+
+  it('respects recommended_api strictly and prefers generate-content URL when interactions maps to google-generative-ai', () => {
+    // Unknown recommended_api must NOT be misclassified even if generate-content is present in `api`.
+    expect(
+      resolveOverflowProtocol({
+        id: 'weird-model',
+        recommended_api: 'systemone-not-chat',
+        api: { 'generate-content': { base_url: 'https://opencode.ai/inference/go/google/v1beta' } },
+      }),
+    ).toBeUndefined()
+
+    const plan = buildSyncPlan({
+      builtinModels: SAMPLE_BUILTIN,
+      liveModels: {
+        data: [
+          { id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 1214' },
+          {
+            id: 'weird-model',
+            type: 'chat',
+            recommended_api: 'systemone-not-chat',
+            api: { 'generate-content': { base_url: 'https://opencode.ai/inference/go/google/v1beta' } },
+          },
+        ],
+      },
+      config: BASE_CONFIG,
+    })
+    expect(plan?.overflowProfiles.size).toBe(0)
+    expect(plan?.stats.skippedNewIds).toEqual(['weird-model'])
+
+    // Because DSH only supports `google-generative-ai`, prefer generate-content URL over a distinct interactions URL.
+    const both = resolveOverflowProtocol({
+      id: 'gemini-next',
+      recommended_api: 'interactions',
+      api: {
+        'generate-content': { base_url: 'https://opencode.ai/inference/go/google/v1beta' },
+        interactions: { base_url: 'https://opencode.ai/inference/go/interactions/v1beta' },
+      },
+    })
+    expect(both?.api).toBe('google-generative-ai')
+    expect(both?.baseURL).toBe('https://opencode.ai/inference/go/google/v1beta')
+
+    // Fall back to interactions URL only when generate-content is absent.
+    const interactionsOnly = resolveOverflowProtocol({
+      id: 'gemini-interactions-only',
+      recommended_api: 'interactions',
+      api: {
+        interactions: { base_url: 'https://opencode.ai/inference/go/interactions/v1beta' },
+      },
+    })
+    expect(interactionsOnly?.api).toBe('google-generative-ai')
+    expect(interactionsOnly?.baseURL).toBe('https://opencode.ai/inference/go/interactions/v1beta')
   })
 })
 

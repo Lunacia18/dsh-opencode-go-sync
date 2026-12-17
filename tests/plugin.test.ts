@@ -74,6 +74,7 @@ function makeTempCachePath(): string {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir) fs.rmSync(dir, { recursive: true, force: true })
@@ -224,6 +225,154 @@ describe('apply and sync runtime lifecycle', () => {
     expect(warn).toHaveBeenCalledWith(
       'opencode-go-sync: failed to apply route "opencode-go-responses" (simulated failure)',
     )
+    runtime.dispose()
+  })
+
+  it('does not overwrite disk cache on zero-overlap response and preserves offline restart recovery', async () => {
+    const cachePath = makeTempCachePath()
+    writeCachedModels(cachePath, [
+      { id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 1214' },
+      { id: 'new-b', type: 'chat', name: 'New B', recommended_api: 'responses' },
+    ])
+
+    const first = createMockContext()
+    const unrelatedFetch: FetchLike = async () =>
+      new Response(
+        JSON.stringify({ data: [{ id: 'totally-unrelated', type: 'chat', name: 'Unrelated' }] }),
+        { status: 200 },
+      )
+    const rt1 = createSyncRuntime(first.ctx, DEFAULT_PLUGIN_CONFIG, {
+      cachePath,
+      fetchImpl: unrelatedFetch,
+    })
+    await rt1.ready
+
+    // In-memory routes stay intact and disk cache is not poisoned.
+    expect(first.registered.has('opencode-go')).toBe(true)
+    expect(first.registered.has('opencode-go-responses')).toBe(true)
+    expect(readCachedModels(cachePath)?.map(m => m.id)).toEqual(['deepseek-v4.1-flash', 'new-b'])
+    expect(first.warn).toHaveBeenCalledWith(
+      expect.stringContaining('keeping current catalog and cache'),
+    )
+    rt1.dispose()
+
+    // Simulated offline restart still restores the previous valid cache.
+    const second = createMockContext()
+    const offlineFetch: FetchLike = async () => {
+      throw new Error('ECONNREFUSED')
+    }
+    const rt2 = createSyncRuntime(second.ctx, DEFAULT_PLUGIN_CONFIG, {
+      cachePath,
+      fetchImpl: offlineFetch,
+    })
+    await rt2.ready
+    expect(second.registered.get('opencode-go')?.models).toEqual([
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1214' },
+    ])
+    expect(second.registered.has('opencode-go-responses')).toBe(true)
+    rt2.dispose()
+  })
+
+  it('does not overwrite disk cache when applying the primary route throws', async () => {
+    const cachePath = makeTempCachePath()
+    writeCachedModels(cachePath, [
+      { id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 1214' },
+    ])
+
+    const { ctx, register } = createMockContext()
+    const origRegister = register.getMockImplementation()!
+    let calls = 0
+    register.mockImplementation((provider, profile) => {
+      const handle = origRegister(provider, profile)
+      handle.replace = () => {
+        calls++
+        throw new Error('invalid primary profile')
+      }
+      return handle
+    })
+
+    const fetchImpl: FetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          data: [{ id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 9999' }],
+        }),
+        { status: 200 },
+      )
+    const runtime = createSyncRuntime(ctx, DEFAULT_PLUGIN_CONFIG, { cachePath, fetchImpl })
+    await runtime.ready
+
+    expect(calls).toBe(1)
+    expect(readCachedModels(cachePath)?.[0]?.name).toBe('DeepSeek V4.1 Flash 1214')
+    runtime.dispose()
+  })
+
+  it('recovers on periodic tick when initial discoverModels throws', async () => {
+    vi.useFakeTimers()
+    const cachePath = makeTempCachePath()
+    const mock = createMockContext()
+    const discover = vi.mocked(mock.ctx.llm.discoverModels)
+    discover.mockRejectedValueOnce(new Error('llm-pi-ai not ready'))
+
+    const fetchImpl: FetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          data: [{ id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 1214' }],
+        }),
+        { status: 200 },
+      )
+
+    const runtime = createSyncRuntime(
+      mock.ctx,
+      { ...DEFAULT_PLUGIN_CONFIG, refreshIntervalMinutes: 5 },
+      { cachePath, fetchImpl },
+    )
+    await runtime.ready
+    expect(mock.registered.size).toBe(0)
+    expect(mock.warn).toHaveBeenCalledWith(expect.stringContaining('will retry on next sync'))
+
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(mock.registered.get('opencode-go')?.models).toEqual([
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1214' },
+    ])
+    runtime.dispose()
+  })
+
+  it('warns once and recovers on periodic tick when initial discoverModels returns empty', async () => {
+    vi.useFakeTimers()
+    const cachePath = makeTempCachePath()
+    const mock = createMockContext()
+    const discover = vi.mocked(mock.ctx.llm.discoverModels)
+    discover.mockResolvedValueOnce([]).mockResolvedValueOnce([])
+
+    const fetchImpl: FetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          data: [{ id: 'deepseek-v4.1-flash', type: 'chat', name: 'DeepSeek V4.1 Flash 1214' }],
+        }),
+        { status: 200 },
+      )
+
+    const runtime = createSyncRuntime(
+      mock.ctx,
+      { ...DEFAULT_PLUGIN_CONFIG, refreshIntervalMinutes: 5 },
+      { cachePath, fetchImpl },
+    )
+    await runtime.ready
+    expect(mock.registered.size).toBe(0)
+    expect(mock.warn).toHaveBeenCalledTimes(1)
+
+    // Still empty on first periodic tick: warn is deduplicated, cache stays unwritten.
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(mock.registered.size).toBe(0)
+    expect(mock.warn).toHaveBeenCalledTimes(1)
+    expect(readCachedModels(cachePath)).toBeNull()
+
+    // Populated on second periodic tick: recovers and writes cache.
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(mock.registered.get('opencode-go')?.models).toEqual([
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1214' },
+    ])
+    expect(readCachedModels(cachePath)?.map(m => m.id)).toEqual(['deepseek-v4.1-flash'])
     runtime.dispose()
   })
 })
